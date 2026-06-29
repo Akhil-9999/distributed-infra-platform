@@ -1,0 +1,105 @@
+version: "3.9"
+
+networks:
+  infra:
+    driver: bridge
+
+volumes:
+  prometheus_data: {}
+  grafana_data: {}
+
+services:
+
+  # ── API Gateway ──────────────────────────────────────────────────────────
+  api-gateway:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.gateway
+    image: distributed-infra/api-gateway:dev
+    ports:
+      - "8080:8080"
+    environment:
+      GATEWAY_PORT: "8080"
+      GATEWAY_JWT_SECRET: "${GATEWAY_JWT_SECRET:-dev-secret-change-me}"
+      GATEWAY_ADMIN_TOKEN: "${GATEWAY_ADMIN_TOKEN:-dev-admin-change-me}"
+    volumes:
+      - ../../api-gateway/config.yaml:/config.yaml:ro
+    healthcheck:
+      test: ["CMD", "/gateway", "--healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+    networks: [infra]
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256M
+
+  # ── Observability Service ────────────────────────────────────────────────
+  observability:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.observability
+    image: distributed-infra/observability:dev
+    ports:
+      - "8090:8090"
+    environment:
+      AWS_DEFAULT_REGION: "${AWS_DEFAULT_REGION:-us-east-1}"
+      AWS_ACCESS_KEY_ID: "${AWS_ACCESS_KEY_ID}"
+      AWS_SECRET_ACCESS_KEY: "${AWS_SECRET_ACCESS_KEY}"
+    depends_on:
+      api-gateway:
+        condition: service_healthy
+    restart: unless-stopped
+    networks: [infra]
+
+  # ── Prometheus ───────────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.52.0
+    ports:
+      - "9090:9090"
+    volumes:
+      - ../../deploy/docker/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=15d"
+      - "--web.enable-lifecycle"
+    networks: [infra]
+    restart: unless-stopped
+
+  # ── Grafana ──────────────────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:10.4.2
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_PASSWORD:-admin}"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - grafana_data:/var/lib/grafana
+    depends_on: [prometheus]
+    networks: [infra]
+    restart: unless-stopped
+
+  # ── Stub backend services (for local testing) ────────────────────────────
+  compute-service:
+    image: kennethreitz/httpbin
+    networks: [infra]
+    environment:
+      PORT: "8001"
+
+  storage-service:
+    image: kennethreitz/httpbin
+    networks: [infra]
+    environment:
+      PORT: "8002"
+
+  analytics-service:
+    image: kennethreitz/httpbin
+    networks: [infra]
+    environment:
+      PORT: "8003"

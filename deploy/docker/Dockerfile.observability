@@ -1,0 +1,21 @@
+FROM python:3.12-slim AS base
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+WORKDIR /app
+
+# Install dependencies as a separate layer for cache efficiency
+COPY observability/requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY observability/ .
+
+# Non-root user
+RUN addgroup --system obs && adduser --system --ingroup obs obs
+USER obs
+
+EXPOSE 8090
+
+CMD ["python", "-m", "uvicorn", "dashboard.api:app", "--host", "0.0.0.0", "--port", "8090", "--workers", "2"]

@@ -1,0 +1,77 @@
+port: 8080
+
+rate_limit:
+  requests_per_second: 5000
+  burst_size: 500
+  per_client_rps: 200
+
+auth:
+  # Override at runtime via GATEWAY_JWT_SECRET env var
+  jwt_secret: "change-me-in-production"
+  api_keys:
+    "svc-compute-key-abc123": "compute-service"
+    "svc-storage-key-xyz789": "storage-service"
+  # Override at runtime via GATEWAY_ADMIN_TOKEN env var
+  admin_token: "change-me-admin-token"
+  skip_paths:
+    - /health/live
+    - /health/ready
+    - /metrics
+
+cors:
+  allowed_origins:
+    - "https://app.example.com"
+    - "https://dashboard.example.com"
+  allowed_methods:
+    - GET
+    - POST
+    - PUT
+    - PATCH
+    - DELETE
+    - OPTIONS
+  allowed_headers:
+    - Authorization
+    - Content-Type
+    - X-Api-Key
+    - X-Request-ID
+  max_age_seconds: 86400
+
+upstreams:
+  - name: compute-service
+    path_prefix: /compute
+    targets:
+      - http://compute-service:8001
+      - http://compute-service-2:8001
+    timeout: 15s
+    strip_prefix: true
+    circuit_breaker:
+      max_requests: 10
+      interval: 60s
+      timeout: 30s
+      failure_ratio: 0.5
+
+  - name: storage-service
+    path_prefix: /storage
+    targets:
+      - http://storage-service:8002
+    timeout: 30s
+    strip_prefix: true
+    circuit_breaker:
+      max_requests: 5
+      interval: 60s
+      timeout: 45s
+      failure_ratio: 0.4
+
+  - name: analytics-service
+    path_prefix: /analytics
+    targets:
+      - http://analytics-service:8003
+      - http://analytics-service-2:8003
+      - http://analytics-service-3:8003
+    timeout: 20s
+    strip_prefix: true
+    circuit_breaker:
+      max_requests: 20
+      interval: 30s
+      timeout: 60s
+      failure_ratio: 0.6

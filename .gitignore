@@ -1,0 +1,35 @@
+# Go
+api-gateway/bin/
+api-gateway/vendor/
+*.exe
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+
+# Secrets (never commit these)
+*.pem
+*.key
+.env.local
+.env.production
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docker
+.docker/
+
+# Coverage
+coverage.out
+coverage.xml
+.coverage

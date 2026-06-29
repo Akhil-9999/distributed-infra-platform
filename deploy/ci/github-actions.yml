@@ -1,0 +1,171 @@
+name: CI/CD — Distributed Infra Platform
+
+on:
+  push:
+    branches: [main, "release/**"]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GO_VERSION: "1.22"
+  PYTHON_VERSION: "3.12"
+  REGISTRY: ghcr.io
+  IMAGE_GATEWAY: ghcr.io/${{ github.repository }}/api-gateway
+  IMAGE_OBS:     ghcr.io/${{ github.repository }}/observability
+
+jobs:
+
+  # ── Go API Gateway ─────────────────────────────────────────────────────
+  gateway-lint:
+    name: Gateway — Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: api-gateway/go.sum
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v5
+        with:
+          working-directory: api-gateway
+          version: v1.57.2
+
+  gateway-test:
+    name: Gateway — Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: api-gateway/go.sum
+      - name: Run tests with race detector
+        working-directory: api-gateway
+        run: go test -race -coverprofile=coverage.out ./...
+      - name: Assert >80% coverage
+        working-directory: api-gateway
+        run: |
+          COVERAGE=$(go tool cover -func coverage.out | grep total | awk '{print $3}' | tr -d '%')
+          echo "Coverage: ${COVERAGE}%"
+          awk "BEGIN { exit ($COVERAGE < 80) }"
+      - uses: codecov/codecov-action@v4
+        with:
+          files: api-gateway/coverage.out
+
+  # ── Python Observability ────────────────────────────────────────────────
+  obs-lint:
+    name: Observability — Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install linting tools
+        run: pip install ruff mypy
+      - name: ruff
+        run: ruff check observability/
+      - name: mypy
+        run: mypy observability/ --ignore-missing-imports
+
+  obs-test:
+    name: Observability — Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install dependencies
+        run: pip install -r observability/requirements.txt pytest pytest-asyncio pytest-cov
+      - name: Run tests
+        run: |
+          pytest observability/ \
+            --cov=observability \
+            --cov-report=xml \
+            --cov-fail-under=75 \
+            -v
+
+  # ── Docker Build & Push ─────────────────────────────────────────────────
+  build-push:
+    name: Build & Push Images
+    needs: [gateway-test, obs-test]
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta-gateway
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_GATEWAY }}
+          tags: |
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build & push gateway
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.gateway
+          push: true
+          tags: ${{ steps.meta-gateway.outputs.tags }}
+          cache-from: type=gha
+          cache-to:   type=gha,mode=max
+          provenance: true
+          sbom: true
+
+      - name: Build & push observability
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: deploy/docker/Dockerfile.observability
+          push: true
+          tags: ${{ env.IMAGE_OBS }}:${{ github.sha }},${{ env.IMAGE_OBS }}:latest
+          cache-from: type=gha
+          cache-to:   type=gha,mode=max
+
+  # ── Deploy to Staging ───────────────────────────────────────────────────
+  deploy-staging:
+    name: Deploy — Staging
+    needs: build-push
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/setup-kubectl@v3
+
+      - name: Configure kubeconfig
+        run: |
+          echo "${{ secrets.STAGING_KUBECONFIG }}" | base64 -d > /tmp/kubeconfig
+          echo "KUBECONFIG=/tmp/kubeconfig" >> $GITHUB_ENV
+
+      - name: Rolling deploy — gateway
+        run: |
+          kubectl set image deployment/api-gateway \
+            gateway=${{ env.IMAGE_GATEWAY }}:${{ github.sha }} \
+            -n distributed-infra
+          kubectl rollout status deployment/api-gateway -n distributed-infra --timeout=5m
+
+      - name: Smoke test
+        run: |
+          GW_URL=$(kubectl get svc api-gateway -n distributed-infra -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+          curl -f "http://${GW_URL}/health/ready" || exit 1

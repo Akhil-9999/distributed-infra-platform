@@ -1,0 +1,209 @@
+---
+# Namespace
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: distributed-infra
+
+---
+# ConfigMap – non-secret config
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gateway-config
+  namespace: distributed-infra
+data:
+  config.yaml: |
+    port: 8080
+    rate_limit:
+      requests_per_second: 5000
+      burst_size: 500
+      per_client_rps: 200
+    auth:
+      skip_paths: ["/health/live", "/health/ready", "/metrics"]
+    upstreams:
+      - name: compute-service
+        path_prefix: /compute
+        targets: ["http://compute-service.distributed-infra.svc.cluster.local:8001"]
+        timeout: 15s
+        circuit_breaker:
+          failure_ratio: 0.5
+          timeout: 30s
+
+---
+# Secret – injected via external-secrets or Vault in production
+apiVersion: v1
+kind: Secret
+metadata:
+  name: gateway-secrets
+  namespace: distributed-infra
+type: Opaque
+stringData:
+  GATEWAY_JWT_SECRET: "replace-with-real-secret"
+  GATEWAY_ADMIN_TOKEN: "replace-with-real-token"
+
+---
+# Deployment
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-gateway
+  namespace: distributed-infra
+  labels:
+    app: api-gateway
+    version: v1
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: api-gateway
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0      # zero-downtime deploys
+  template:
+    metadata:
+      labels:
+        app: api-gateway
+        version: v1
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port:   "8080"
+        prometheus.io/path:   "/metrics"
+    spec:
+      serviceAccountName: api-gateway
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532      # distroless nonroot
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: distributed-infra/api-gateway:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - secretRef:
+                name: gateway-secrets
+          volumeMounts:
+            - name: config
+              mountPath: /config.yaml
+              subPath: config.yaml
+              readOnly: true
+          resources:
+            requests:
+              cpu: 250m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 2
+          lifecycle:
+            preStop:
+              exec:
+                # Allow in-flight requests to drain before pod is removed
+                command: ["/bin/sh", "-c", "sleep 5"]
+      volumes:
+        - name: config
+          configMap:
+            name: gateway-config
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: api-gateway
+
+---
+# Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-gateway
+  namespace: distributed-infra
+  labels:
+    app: api-gateway
+spec:
+  selector:
+    app: api-gateway
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+  type: ClusterIP
+
+---
+# HorizontalPodAutoscaler – scale on CPU + custom RPS metric
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: api-gateway
+  namespace: distributed-infra
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: api-gateway
+  minReplicas: 3
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 65
+    - type: Pods
+      pods:
+        metric:
+          name: gateway_http_requests_per_second
+        target:
+          type: AverageValue
+          averageValue: "1000"
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Pods
+          value: 3
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300
+
+---
+# PodDisruptionBudget – guarantee availability during node drains
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: api-gateway
+  namespace: distributed-infra
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: api-gateway
+
+---
+# ServiceAccount
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: api-gateway
+  namespace: distributed-infra
